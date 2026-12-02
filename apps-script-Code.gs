@@ -427,43 +427,58 @@ function migrateToShardedStorage() {
 }
 
 /**
- * مزامنة تلقائية من matchesio.com — بمجرد ما تخلص كل مباريات آخر جولة عندنا
- * (تصير "Played" في matchesio)، تضيف الجولة اللي بعدها تلقائيًا. وبكل تشغيلة
- * تحدّث أي نتيجة صارت "Played" بس ما زلنا مسجلينها ناقصة.
+ * مزامنة تلقائية كل ساعة: تعبّي نتيجة أي مباراة خلصت، تحدّث موعد أي مباراة تغيّر وقتها
+ * أو تأجلت، وتضيف الجولة الجاية أول ما تخلص كل مباريات آخر جولة عندنا.
  *
- * تفعيلها مرة وحدة: من محرر Apps Script شغّل الدالة installMatchesioTrigger
- * (تنشئ trigger زمني يشغّل runMatchesioSync كل ساعة). قبلها جرّب runMatchesioSync
- * يدويًا مرة واحدة من قائمة Run عشان تتأكد كل شي يشتغل صح ويطلب صلاحية الوصول
- * لموقع matchesio.com.
+ * المصادر — مجانية وما تحتاج حساب ولا مفتاح:
+ *   - TheSportsDB: الجولات كاملة برقمها (مين يلعب مع مين، الوقت، الحالة، النتيجة).
+ *   - ESPN: نفس المباريات حسب اليوم — مصدر ثاني نتأكد فيه.
+ * (matchesio.com، المصدر الأول، قفل نهائيًا في نوفمبر ٢٠٢٦.)
+ *
+ * القواعد:
+ *   - النتيجة تنكتب أول ما المباراة تخلص بأي مصدر من الاثنين. ولو الاثنين عندهم نتيجة
+ *     ومختلفين، ما تنكتب وتطلع في السجل تحت "held" عشان تتأكد منها بنفسك.
+ *   - وقت المباراة ما يتغير إلا إذا المصدرين اتفقوا على الوقت الجديد.
+ *   - المؤجلة بدون موعد جديد تضل مفتوحة للتوقع لين ينحدد موعدها، وما ترجع أبدًا
+ *     لتاريخها القديم.
+ *   - أي مباراة يقول مصدر إنها قاعدة تنلعب الحين تتقفل فورًا.
+ *
+ * الـ trigger اللي يشغّل المزامنة كل ساعة مركّب من قبل على runMatchesioSync — الاسم
+ * من أيام matchesio وخليناه زي ما هو عشان ما تحتاج تركّب شي من جديد. بعد ما تلصق
+ * الكود وتحفظ، شغّل runMatchesioSync مرة وحدة يدويًا من قائمة Run وشوف السجل.
  */
 
-var MATCHESIO_JSON_URL = 'https://www.matchesio.com/competition/pro-league-sa/export/json/';
+var TSDB_ROUND_URL = 'https://www.thesportsdb.com/api/v1/json/123/eventsround.php?id=4668'; // + &s=<season>&r=<round>
+var ESPN_DAY_URL = 'https://site.api.espn.com/apis/site/v2/sports/soccer/ksa.1/scoreboard?dates='; // + YYYYMMDD
+var DAY_MS = 24 * 60 * 60 * 1000;
+var RECENT_MS = 3 * DAY_MS;      // finished games stay checked this long, for late corrections
+var ESPN_MAX_DAYS_PER_RUN = 25;
 
-// أسماء الفرق كما تجي من matchesio → نفس الاسم العربي المستخدم في SATEAMS بالموقع.
-var MATCHESIO_TEAM_MAP = {
-  'Al-Hilal Saudi FC': 'الهلال',
-  'Al-Nassr': 'النصر',
-  'Al-Ittihad FC': 'الاتحاد',
-  'Al-Ahli Jeddah': 'الأهلي',
-  'Al-Qadisiyah FC': 'القادسية',
-  'Al Shabab': 'الشباب',
-  'Al-Fateh': 'الفتح',
-  'Al Khaleej Saihat': 'الخليج',
-  'Al Taawon': 'التعاون',
-  'Abha': 'أبها',
-  'NEOM': 'نيوم',
-  'Al-Fayha': 'الفيحاء',
-  'Al-Ettifaq': 'الاتفاق',
-  'Al-Hazm': 'الحزم',
-  'Al Riyadh': 'الرياض',
-  'Al Diriyah': 'الدرعية',
-  'Al Kholood': 'الخلود',
-  'Al-Faisaly FC': 'الفيصلي'
+// Every spelling the feeds use for each club → the Arabic name stored on the site (SATEAMS).
+var TEAM_FEED_NAMES = {
+  'الهلال': ['Al-Hilal', 'Al Hilal', 'Al-Hilal Saudi FC'],
+  'النصر': ['Al-Nassr', 'Al Nassr'],
+  'الاتحاد': ['Al-Ittihad', 'Al Ittihad', 'Al-Ittihad FC'],
+  'الأهلي': ['Al-Ahli', 'Al Ahli', 'Al-Ahli Jeddah'],
+  'القادسية': ['Al-Qadsiah', 'Al Qadsiah', 'Al-Qadisiyah FC'],
+  'الشباب': ['Al-Shabab', 'Al Shabab'],
+  'الفتح': ['Al-Fateh', 'Al Fateh'],
+  'الخليج': ['Al-Khaleej', 'Al Khaleej', 'Al Khaleej Saihat'],
+  'التعاون': ['Al-Taawoun', 'Al Taawoun', 'Al Taawon'],
+  'أبها': ['Abha'],
+  'نيوم': ['Neom', 'Neom SC'],
+  'الفيحاء': ['Al-Fayha', 'Al Fayha'],
+  'الاتفاق': ['Al-Ettifaq', 'Al Ettifaq'],
+  'الحزم': ['Al-Hazem', 'Al Hazem', 'Al-Hazm'],
+  'الرياض': ['Al-Riyadh', 'Al Riyadh'],
+  'الدرعية': ['Al-Diriyah', 'Al Diriyah'],
+  'الخلود': ['Al-Kholood', 'Al Kholood'],
+  'الفيصلي': ['Al-Faisaly', 'Al Faisaly', 'Al-Faisaly FC']
 };
 
-// نفس TEAM_STADIUM في js/data.js — ملعب الفريق المضيف الافتراضي، مو ملعب matchesio
-// المحدد، عشان يطابق نفس الأسلوب اللي الجولات الحالية متخزنة فيه أصلًا.
-var MATCHESIO_TEAM_STADIUM = {
+// نفس TEAM_STADIUM في js/data.js — ملعب الفريق المضيف الافتراضي، عشان يطابق نفس
+// الأسلوب اللي الجولات الحالية متخزنة فيه أصلًا.
+var HOME_STADIUM = {
   'الهلال': 'ملعب الهلال', 'النصر': 'ملعب النصر',
   'الاتحاد': 'ملعب الاتحاد', 'الأهلي': 'ملعب الأهلي',
   'القادسية': 'ملعب القادسية', 'الشباب': 'ملعب الشباب',
@@ -479,183 +494,360 @@ function uid_(prefix) {
   return prefix + '_' + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
 }
 
-function fetchMatchesioMatches_() {
-  var resp = UrlFetchApp.fetch(MATCHESIO_JSON_URL, { muteHttpExceptions: true });
-  if (resp.getResponseCode() !== 200) {
-    throw new Error('matchesio HTTP ' + resp.getResponseCode());
-  }
-  return JSON.parse(resp.getContentText());
-}
-
 function roundMatchday_(name) {
   var m = /الجولة\s*(\d+)/.exec(name || '');
   return m ? Number(m[1]) : null;
 }
 
-// House rule: a postponed game stays open for predictions until it actually starts.
-// The trap is the ORIGINAL date: matchesio keeps it on a game it lists as Postponed,
-// and before it hears about a postponement at all it simply still shows the old
-// date as "To be played". Either way that old date must never close the game. So a
-// postponed game remembers the date it was moved from (postponedFrom), and only a
-// date different from that one counts as its new kickoff. A new date set by hand
-// (m.kickoffTimeTBD = the day is known but not the time) is left alone until
-// matchesio publishes the real kickoff.
-function applyPostponement_(m, f) {
-  var feedIso = f.dateTime ? new Date(f.dateTime).toISOString() : null;
-  var changed = false;
-  if (!m.postponed && f.status === 'Postponed') {
-    m.postponed = true;
-    m.postponedFrom = m.kickoff || feedIso;
-    m.kickoff = null; // no new date yet -> open until it gets one
-    changed = true;
+var teamByFeedName_ = null;
+function feedNameKey_(name) { return String(name || '').toLowerCase().replace(/[^a-z]/g, ''); }
+function teamAr_(feedName) {
+  if (!teamByFeedName_) {
+    teamByFeedName_ = {};
+    Object.keys(TEAM_FEED_NAMES).forEach(function (ar) {
+      TEAM_FEED_NAMES[ar].forEach(function (n) { teamByFeedName_[feedNameKey_(n)] = ar; });
+    });
   }
-  if (!m.postponed) return changed;
-  // Flagged before postponedFrom existed: then only a future date can be a new one.
-  var isNewDate = !!feedIso && (m.postponedFrom ? feedIso !== m.postponedFrom : new Date(feedIso).getTime() > Date.now());
-  if (isNewDate && (feedIso !== m.kickoff || m.kickoffTimeTBD)) {
-    m.kickoff = feedIso;
-    delete m.kickoffTimeTBD;
-    changed = true;
-  }
-  return changed;
+  return teamByFeedName_[feedNameKey_(feedName)] || null;
 }
 
-function syncFromMatchesio_() {
+// TheSportsDB gives UTC with no zone marker ("2026-12-03T17:30:00"), ESPN "2026-12-03T17:30Z".
+// Parsed by hand so it doesn't depend on how the script runtime's Date parser reads either.
+function parseUtc_(s) {
+  var m = /^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d))?(?:\.\d+)?(Z|([+-])(\d\d):?(\d\d))?$/.exec(String(s || '').trim());
+  if (!m) return null;
+  var t = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] || 0));
+  if (m[8]) t -= (m[8] === '+' ? 1 : -1) * (Number(m[9]) * 60 + Number(m[10])) * 60000;
+  return new Date(t).toISOString();
+}
+
+function utcDay_(iso) { return iso ? iso.slice(0, 10).replace(/-/g, '') : null; }
+
+// The Saudi season runs August to May.
+function seasonLabel_(date) {
+  var y = date.getUTCFullYear();
+  return date.getUTCMonth() >= 6 ? y + '-' + (y + 1) : (y - 1) + '-' + y;
+}
+
+function fetchJson_(url) {
+  var resp = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  if (resp.getResponseCode() !== 200) throw new Error('HTTP ' + resp.getResponseCode());
+  return JSON.parse(resp.getContentText());
+}
+
+function scoreNum_(v) {
+  if (v && typeof v === 'object') v = v.value != null ? v.value : v.displayValue;
+  if (v === null || v === undefined || v === '') return null;
+  var n = Number(v);
+  return isNaN(n) ? null : n;
+}
+
+// Both feeds are turned into the same shape:
+// { home, away (Arabic, null if unknown), kickoff (ISO), status, homeScore, awayScore }
+// status: 'scheduled' | 'live' | 'played' | 'postponed' | 'cancelled'
+function tsdbStatus_(s) {
+  s = String(s || '').toUpperCase();
+  if (s === 'FT' || s === 'AET' || s === 'PEN' || s === 'MATCH FINISHED' || s === 'AWD' || s === 'WO') return 'played';
+  if (s === 'PST' || s === 'POSTPONED') return 'postponed';
+  if (s === 'CANC' || s === 'ABD' || s === 'CANCELLED' || s === 'ABANDONED') return 'cancelled';
+  if (['1H', 'HT', '2H', 'ET', 'BT', 'P', 'LIVE', 'INT', 'SUSP', 'BREAK', 'IN PLAY'].indexOf(s) !== -1) return 'live';
+  return 'scheduled';
+}
+
+function fetchTsdbRound_(season, md) {
+  var j = fetchJson_(TSDB_ROUND_URL + '&s=' + season + '&r=' + md);
+  return (j.events || []).map(function (e) {
+    return {
+      home: teamAr_(e.strHomeTeam), away: teamAr_(e.strAwayTeam),
+      feedNames: e.strHomeTeam + ' v ' + e.strAwayTeam,
+      kickoff: parseUtc_(e.strTimestamp || (e.dateEvent + 'T' + e.strTime)),
+      status: tsdbStatus_(e.strStatus),
+      homeScore: scoreNum_(e.intHomeScore), awayScore: scoreNum_(e.intAwayScore)
+    };
+  });
+}
+
+function espnStatus_(type) {
+  type = type || {};
+  if (type.completed) return 'played';
+  if (type.name === 'STATUS_POSTPONED') return 'postponed';
+  if (type.name === 'STATUS_CANCELED' || type.name === 'STATUS_ABANDONED') return 'cancelled';
+  return type.state === 'in' ? 'live' : 'scheduled';
+}
+
+function fetchEspnDay_(day) {
+  var j = fetchJson_(ESPN_DAY_URL + day);
+  var out = [];
+  (j.events || []).forEach(function (e) {
+    var c = e.competitions && e.competitions[0];
+    if (!c || !c.competitors) return;
+    var h = c.competitors.filter(function (x) { return x.homeAway === 'home'; })[0];
+    var a = c.competitors.filter(function (x) { return x.homeAway === 'away'; })[0];
+    if (!h || !a || !h.team || !a.team) return;
+    out.push({
+      home: teamAr_(h.team.displayName), away: teamAr_(a.team.displayName),
+      kickoff: parseUtc_(e.date),
+      status: espnStatus_(e.status && e.status.type),
+      homeScore: scoreNum_(h.score), awayScore: scoreNum_(a.score)
+    });
+  });
+  return out;
+}
+
+// ESPN may list the same pairing more than once (e.g. its old and new date): a result
+// wins, then a game in progress, then whichever date is nearest the one we expect.
+function pickEspn_(list, nearMs) {
+  if (!list || !list.length) return null;
+  var first = function (st) { return list.filter(function (x) { return x.status === st; })[0]; };
+  return first('played') || first('live') || list.slice().sort(function (a, b) {
+    return Math.abs(new Date(a.kickoff).getTime() - nearMs) - Math.abs(new Date(b.kickoff).getTime() - nearMs);
+  })[0];
+}
+
+// A game's kickoff only follows the feeds where they agree, so one stale or wrong source
+// can't close a game early — or keep it open while it's being played:
+//   - a source says it's being played right now → closed now, whatever we had;
+//   - one source says postponed and the other doesn't show it going ahead at our time →
+//     postponed, open for predictions until it has a new date (house rule);
+//   - both list it at the same future time we haven't acted on yet → that's its kickoff
+//     (a day or more later than we had → it also gets the postponed badge);
+//   - postponed with no date yet → the first future date either source gives that isn't
+//     the old one.
+// m.feedKickoff is the agreed time last taken from the feeds, so a time later set by hand
+// is only overridden once the feeds move again — never by that same old value.
+// espnDayOk says which days ESPN's list was really read: missing from it means "not on
+// that day", whereas a day that failed to load says nothing.
+// Returns '' (nothing changed), 'recorded', 'kickoff' or 'postponed'.
+function applyFeedKickoff_(m, t, e, espnDayOk, now) {
+  var live = [t, e].filter(function (x) {
+    return x && x.status === 'live' && (!x.kickoff || Math.abs(new Date(x.kickoff).getTime() - now) < 6 * 60 * 60 * 1000);
+  })[0];
+  if (live && (!m.kickoff || new Date(m.kickoff).getTime() > now)) {
+    m.kickoff = new Date(Math.min(now, live.kickoff ? new Date(live.kickoff).getTime() : now)).toISOString();
+    delete m.kickoffTimeTBD;
+    return 'kickoff';
+  }
+
+  var result = '';
+  var goingAhead = function (x) { return !!x && x.status !== 'postponed' && x.status !== 'cancelled' && x.kickoff === m.kickoff; };
+  var espnLooked = !!e || (!!m.kickoff && !!espnDayOk[utcDay_(m.kickoff)]);
+  var tPost = !!t && t.status === 'postponed', ePost = !!e && e.status === 'postponed';
+  if (!m.postponed && m.kickoff && ((tPost && espnLooked && !goingAhead(e)) || (ePost && !goingAhead(t)))) {
+    m.postponed = true;
+    m.postponedFrom = m.kickoff;
+    m.kickoff = null; // no new date yet → open until it gets one
+    delete m.kickoffTimeTBD;
+    result = 'postponed';
+  }
+
+  var tSched = t && t.status === 'scheduled' ? t.kickoff : null;
+  var eSched = e && e.status === 'scheduled' ? e.kickoff : null;
+  var candidate = null;
+  if (tSched && tSched === eSched && tSched !== m.feedKickoff) {
+    m.feedKickoff = tSched;
+    if (!result) result = 'recorded';
+    candidate = tSched;
+  } else if (m.postponed && !m.kickoff) {
+    [tSched, eSched].forEach(function (x) {
+      if (x && x !== m.postponedFrom && new Date(x).getTime() > now && (!candidate || x < candidate)) candidate = x;
+    });
+  }
+  if (!candidate || candidate === m.kickoff || new Date(candidate).getTime() <= now) return result;
+  if (m.postponed && candidate === m.postponedFrom) return result; // a feed still showing the old date
+
+  var movedLaterBy = m.kickoff ? new Date(candidate).getTime() - new Date(m.kickoff).getTime() : 0;
+  if (!m.postponed && movedLaterBy >= DAY_MS) {
+    m.postponed = true;
+    m.postponedFrom = m.kickoff;
+    result = 'postponed';
+  } else if (result !== 'postponed') {
+    result = 'kickoff';
+  }
+  m.kickoff = candidate;
+  delete m.kickoffTimeTBD;
+  return result;
+}
+
+function syncScores_() {
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
-  var result = { changed: false, scoresUpdated: 0, postponedUpdated: 0, roundImported: null, error: null };
+  var result = { changed: false, scoresUpdated: 0, kickoffsUpdated: 0, postponedUpdated: 0, roundImported: null, held: [], error: null };
+  var errors = [];
   try {
-    var fixtures;
-    try {
-      fixtures = fetchMatchesioMatches_();
-    } catch (fetchErr) {
-      result.error = 'fetch: ' + fetchErr;
-      return result;
-    }
-
-    // Rounds live one per row ('round_<id>', see saveRounds_), not in a single
-    // 'rounds' cell. This function used to read and write that old cell — which
-    // nothing reads since the storage change — so scores and new rounds were
-    // landing in a dead copy and never reaching the site. Each row's position is
+    // Rounds live one per row ('round_<id>', see saveRounds_). Each row's position is
     // kept so a changed round can be rewritten in place.
     var sheet = getSheet_();
     var data = sheet.getDataRange().getValues();
     var entries = [];
     for (var i = 1; i < data.length; i++) {
       if (String(data[i][0]).indexOf('round_') !== 0) continue;
-      try { entries.push({ rowIndex: i, round: JSON.parse(data[i][1]), dirty: false }); } catch (e) { /* skip a corrupt row */ }
+      try {
+        var rnd = JSON.parse(data[i][1]);
+        entries.push({ rowIndex: i, round: rnd, md: roundMatchday_(rnd.name), dirty: false });
+      } catch (e) { /* skip a corrupt row */ }
     }
     if (!entries.length) { result.error = 'no rounds yet'; return result; }
-    var rounds = entries.map(function (en) { return en.round; });
 
-    // فهرسة مباريات matchesio حسب "رقم الجولة|الفريق المضيف|الفريق الضيف" عشان
-    // نستخدمها بتحديث النتائج، وحسب رقم الجولة لوحده عشان نجيب جولة كاملة جديدة.
-    var byKey = {}, byMatchday = {};
-    fixtures.forEach(function (f) {
-      var home = MATCHESIO_TEAM_MAP[f.homeTeam], away = MATCHESIO_TEAM_MAP[f.awayTeam];
-      if (!home || !away) return; // اسم فريق ما نعرفه — تجاهل هذي المباراة بدل ما نخمّن
-      f._home = home; f._away = away;
-      byKey[f.matchday + '|' + home + '|' + away] = f;
-      (byMatchday[f.matchday] = byMatchday[f.matchday] || []).push(f);
-    });
+    var now = Date.now();
+    var season = seasonLabel_(new Date(now));
+    var isRecent = function (m) { return m.finished && !!m.kickoff && now - new Date(m.kickoff).getTime() < RECENT_MS; };
 
-    // ١) عبّي نتيجة أي مباراة صارت "Played" في matchesio وعندنا لسه ناقصة أو غلط.
+    var maxMd = null;
+    entries.forEach(function (en) { if (en.md != null && (maxMd == null || en.md > maxMd)) maxMd = en.md; });
+    var latest = entries.filter(function (en) { return en.md === maxMd; })[0];
+    var nextMd = maxMd != null ? maxMd + 1 : null;
+    var nextExists = entries.some(function (en) { return en.md === nextMd; });
+
+    // ١) TheSportsDB: every round with a game still to finish (or just finished), plus the
+    // next one once nothing in the newest round is still to kick off.
+    var mds = {};
     entries.forEach(function (en) {
-      var rnd = en.round;
-      var md = roundMatchday_(rnd.name);
-      if (md == null) return;
-      rnd.matches.forEach(function (m) {
-        var f = byKey[md + '|' + m.home + '|' + m.away];
-        if (!f) return;
+      if (en.md == null) return;
+      if (en.round.matches.some(function (m) { return !m.finished || isRecent(m); })) mds[en.md] = true;
+    });
+    var latestUnderway = !!latest && latest.round.matches.every(function (m) {
+      return m.finished || m.postponed || (!!m.kickoff && new Date(m.kickoff).getTime() <= now);
+    });
+    if (nextMd != null && !nextExists && latestUnderway) mds[nextMd] = true;
 
-        // Postponed games: see applyPostponement_. m.postponed is also what the site
-        // uses to tell players the game was postponed.
-        if (!m.finished && f.status !== 'Played' && applyPostponement_(m, f)) {
-          en.dirty = true;
-          result.postponedUpdated++;
-          result.changed = true;
+    var tsdb = {};
+    Object.keys(mds).forEach(function (md) {
+      try { tsdb[md] = fetchTsdbRound_(season, md); }
+      catch (err) { errors.push('TheSportsDB round ' + md + ': ' + err.message); }
+    });
+    var tsdbFor = function (md, home, away) {
+      return (tsdb[md] || []).filter(function (f) { return f.home === home && f.away === away; })[0] || null;
+    };
+
+    // ٢) ESPN: the days those games are (or were) on, nearest first.
+    var dayDistance = {};
+    var wantDay = function (iso) {
+      if (!iso) return;
+      var ms = new Date(iso).getTime();
+      if (ms < now - 10 * DAY_MS || ms > now + 120 * DAY_MS) return;
+      dayDistance[utcDay_(iso)] = Math.abs(ms - now);
+    };
+    entries.forEach(function (en) {
+      en.round.matches.forEach(function (m) {
+        if (m.finished && !isRecent(m)) return;
+        wantDay(m.kickoff);
+        var t = tsdbFor(en.md, m.home, m.away);
+        if (t) wantDay(t.kickoff);
+      });
+    });
+    (tsdb[nextMd] || []).forEach(function (f) { wantDay(f.kickoff); });
+    var espnByPair = {}, espnDayOk = {};
+    Object.keys(dayDistance)
+      .sort(function (a, b) { return dayDistance[a] - dayDistance[b]; })
+      .slice(0, ESPN_MAX_DAYS_PER_RUN)
+      .forEach(function (day) {
+        try {
+          fetchEspnDay_(day).forEach(function (ev) {
+            if (!ev.home || !ev.away) return;
+            var k = ev.home + '|' + ev.away;
+            (espnByPair[k] = espnByPair[k] || []).push(ev);
+          });
+          espnDayOk[day] = true;
+        } catch (err) { errors.push('ESPN ' + day + ': ' + err.message); }
+      });
+    var espnFor = function (home, away, nearIso) {
+      return pickEspn_(espnByPair[home + '|' + away], nearIso ? new Date(nearIso).getTime() : now);
+    };
+
+    // ٣) كل مباراة: النتيجة أول، وإذا ما خلصت، موعدها.
+    entries.forEach(function (en) {
+      if (en.md == null) return;
+      en.round.matches.forEach(function (m) {
+        if (m.finished && !isRecent(m)) return;
+        var t = tsdbFor(en.md, m.home, m.away);
+        var e = espnFor(m.home, m.away, (t && t.kickoff) || m.kickoff);
+        var tr = t && t.status === 'played' && t.homeScore != null && t.awayScore != null ? t : null;
+        var er = e && e.status === 'played' && e.homeScore != null && e.awayScore != null ? e : null;
+
+        if (tr && er && (tr.homeScore !== er.homeScore || tr.awayScore !== er.awayScore)) {
+          result.held.push(en.round.name + ': ' + m.home + ' × ' + m.away + ' — TheSportsDB ' +
+            tr.homeScore + '-' + tr.awayScore + ' / ESPN ' + er.homeScore + '-' + er.awayScore);
+          return;
+        }
+        if (m.finished) {
+          // Already has a result: only a correction both sources agree on replaces it.
+          if (tr && er && (m.homeScore !== tr.homeScore || m.awayScore !== tr.awayScore)) {
+            m.homeScore = tr.homeScore; m.awayScore = tr.awayScore;
+            en.dirty = true; result.scoresUpdated++;
+          }
+          return;
+        }
+        var r = tr || er;
+        if (r) {
+          m.homeScore = r.homeScore; m.awayScore = r.awayScore; m.finished = true;
+          // A postponed game may have no kickoff on file, or only a day — record when it was played.
+          if ((!m.kickoff || m.kickoffTimeTBD) && r.kickoff) m.kickoff = r.kickoff;
+          delete m.kickoffTimeTBD;
+          en.dirty = true; result.scoresUpdated++;
+          return;
         }
 
-        if (f.status !== 'Played' || !f.result) return;
-        var rm = /^(\d+)\s*[-–]\s*(\d+)$/.exec(String(f.result).trim());
-        if (!rm) return;
-        var hs = Number(rm[1]), as = Number(rm[2]);
-        if (m.finished && m.homeScore === hs && m.awayScore === as) return; // متطابقة أصلًا
-        m.homeScore = hs; m.awayScore = as; m.finished = true;
-        // A postponed game may have no kickoff on file, or only a day — record when it was played.
-        if ((!m.kickoff || m.kickoffTimeTBD) && f.dateTime) { m.kickoff = new Date(f.dateTime).toISOString(); delete m.kickoffTimeTBD; }
-        en.dirty = true;
-        result.scoresUpdated++;
-        result.changed = true;
+        var change = applyFeedKickoff_(m, t, e, espnDayOk, now);
+        if (change) en.dirty = true;
+        if (change === 'kickoff') result.kickoffsUpdated++;
+        if (change === 'postponed') result.postponedUpdated++;
       });
     });
 
-    // ٢) إذا آخر جولة عندنا خلصت كل مبارياتها، جيب الجولة اللي بعدها.
-    var maxMd = null;
-    rounds.forEach(function (rnd) {
-      var md = roundMatchday_(rnd.name);
-      if (md != null && (maxMd == null || md > maxMd)) maxMd = md;
-    });
-    if (maxMd != null) {
-      var currentRound = rounds.filter(function (r) { return roundMatchday_(r.name) === maxMd; })[0];
-      // A game that was postponed (or cancelled) isn't going to be played with the
-      // rest of its round, so it must not hold the next round hostage — one postponed
-      // game would otherwise keep a whole round off the site (and players from
-      // predicting it), even after it's been rescheduled for weeks later. Everything
-      // else still has to be finished.
+    // ٤) إذا كل مباريات آخر جولة عندنا خلصت، أضف الجولة اللي بعدها. مباراة تأجلت (أو
+    // انلغت) ما تلعب مع جولتها، فما توقف الجولة الجاية — غيرها لازم يكون خلص.
+    var newRound = null;
+    if (latest && nextMd != null && !nextExists && tsdb[nextMd] && tsdb[nextMd].length) {
       var finishedCount = 0, allSettled = true;
-      currentRound.matches.forEach(function (m) {
+      latest.round.matches.forEach(function (m) {
         if (m.finished) { finishedCount++; return; }
         if (m.postponed) return;
-        var cf = byKey[maxMd + '|' + m.home + '|' + m.away];
-        if (!(cf && (cf.status === 'Postponed' || cf.status === 'Cancelled'))) allSettled = false;
+        var t = tsdbFor(maxMd, m.home, m.away);
+        if (!(t && (t.status === 'postponed' || t.status === 'cancelled'))) allSettled = false;
       });
-      var currentFullyFinished = currentRound.matches.length > 0 && finishedCount > 0 && allSettled;
-      var nextMd = maxMd + 1;
-      var nextAlreadyExists = rounds.some(function (r) { return roundMatchday_(r.name) === nextMd; });
-      var nextFixtures = byMatchday[nextMd] || [];
-      if (currentFullyFinished && !nextAlreadyExists && nextFixtures.length > 0) {
-        var allMapped = fixtures.filter(function (f) { return f.matchday === nextMd; })
-          .every(function (f) { return MATCHESIO_TEAM_MAP[f.homeTeam] && MATCHESIO_TEAM_MAP[f.awayTeam]; });
-        if (allMapped) {
-          var newMatches = nextFixtures
-            .slice()
-            .sort(function (a, b) { return new Date(a.dateTime) - new Date(b.dateTime); })
+      if (finishedCount > 0 && allSettled) {
+        var fixtures = tsdb[nextMd];
+        var unknown = fixtures.filter(function (f) { return !f.home || !f.away; });
+        if (unknown.length) {
+          errors.push('round ' + nextMd + ' has a team name we don\'t know (' +
+            unknown.map(function (f) { return f.feedNames; }).join(', ') + ') — not added this run');
+        } else {
+          var matches = fixtures.slice()
+            .sort(function (a, b) { return String(a.kickoff).localeCompare(String(b.kickoff)); })
             .map(function (f) {
-              var feedIso = f.dateTime ? new Date(f.dateTime).toISOString() : null;
               var match = {
                 id: uid_('mt'),
-                home: f._home, away: f._away,
-                kickoff: feedIso,
-                stadium: MATCHESIO_TEAM_STADIUM[f._home] || '',
+                home: f.home, away: f.away,
+                kickoff: f.kickoff,
+                stadium: HOME_STADIUM[f.home] || '',
                 predictOpen: true,
                 homeScore: null, awayScore: null, finished: false
               };
-              // arrives already postponed: its listed date is the old one, so it stays open
-              if (f.status === 'Postponed') { match.postponed = true; match.postponedFrom = feedIso; match.kickoff = null; }
+              // Same rules as for games already on the site (e.g. arrives already postponed).
+              applyFeedKickoff_(match, f, espnFor(f.home, f.away, f.kickoff), espnDayOk, now);
               return match;
             });
-          var newRound = { id: uid_('rd'), name: 'الجولة ' + nextMd, matches: newMatches };
-          sheet.appendRow([roundRowKey_(newRound.id), JSON.stringify(newRound)]);
+          newRound = { id: uid_('rd'), name: 'الجولة ' + nextMd, matches: matches };
           result.roundImported = nextMd;
-          result.changed = true;
-        } else {
-          result.error = 'matchday ' + nextMd + ' has an unmapped team name — skipped this run';
         }
       }
     }
 
     entries.forEach(function (en) {
-      if (en.dirty) sheet.getRange(en.rowIndex + 1, 2).setValue(JSON.stringify(en.round));
+      if (en.dirty) { sheet.getRange(en.rowIndex + 1, 2).setValue(JSON.stringify(en.round)); result.changed = true; }
     });
+    if (newRound) { sheet.appendRow([roundRowKey_(newRound.id), JSON.stringify(newRound)]); result.changed = true; }
+    if (result.held.length > 10) result.held = result.held.slice(0, 10);
+    result.error = errors.length ? errors.join(' | ') : null;
     return result;
   } finally {
     lock.releaseLock();
   }
 }
 
+// The hourly trigger calls this by name — kept from when the source was matchesio.
 function runMatchesioSync() {
-  var result = syncFromMatchesio_();
+  var result = syncScores_();
   var sheet = getSheet_();
   var data = sheet.getDataRange().getValues();
   var logRow = -1;
@@ -665,8 +857,10 @@ function runMatchesioSync() {
   var logEntry = JSON.stringify({
     ranAt: new Date().toISOString(),
     scoresUpdated: result.scoresUpdated,
+    kickoffsUpdated: result.kickoffsUpdated,
     postponedUpdated: result.postponedUpdated,
     roundImported: result.roundImported,
+    held: result.held,
     error: result.error
   });
   if (logRow === -1) sheet.appendRow(['matchesioSyncLog', logEntry]);
@@ -681,5 +875,5 @@ function installMatchesioTrigger() {
   });
   existing.forEach(function (t) { ScriptApp.deleteTrigger(t); });
   ScriptApp.newTrigger('runMatchesioSync').timeBased().everyHours(1).create();
-  Logger.log('Installed hourly matchesio sync trigger.');
+  Logger.log('Installed hourly sync trigger.');
 }
