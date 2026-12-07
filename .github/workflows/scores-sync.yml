@@ -1,0 +1,39 @@
+# Every hour: fills in finished results, follows kickoff changes and postponements, and adds
+# the next round — the sync in apps-script-Code.gs, run by sync/run-sync.js. It runs here
+# rather than in Apps Script because the score feeds refuse Google's servers.
+name: Scores sync
+
+on:
+  schedule:
+    - cron: '23 * * * *'   # hourly, away from :00 when GitHub delays scheduled runs the most
+  workflow_dispatch:       # "Run workflow" button, for a run right now
+  push:                    # a change to the sync pushed to dev → dry run, nothing written
+    branches: [dev]
+    paths: ['sync/**', 'apps-script-Code.gs', '.github/workflows/scores-sync.yml']
+
+concurrency:
+  group: scores-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # only for the keep-alive step below
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: node sync/run-sync.js
+        env:
+          DRY_RUN: ${{ github.event_name == 'push' && '1' || '' }}
+      # GitHub stops scheduled runs in a public repo after 60 days without a commit;
+      # re-enabling the workflow through the API once a day resets that clock.
+      - if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%H)" = "03" ]; then
+            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/scores-sync.yml/enable"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -449,7 +449,8 @@ function migrateToShardedStorage() {
  */
 
 var TSDB_ROUND_URL = 'https://www.thesportsdb.com/api/v1/json/123/eventsround.php?id=4668'; // + &s=<season>&r=<round>
-var ESPN_DAY_URL = 'https://site.api.espn.com/apis/site/v2/sports/soccer/ksa.1/scoreboard?dates='; // + YYYYMMDD
+// site.web.api: the same data as site.api.espn.com, which refuses Apps Script's User-Agent (403).
+var ESPN_DAY_URL = 'https://site.web.api.espn.com/apis/site/v2/sports/soccer/ksa.1/scoreboard?dates='; // + YYYYMMDD
 var DAY_MS = 24 * 60 * 60 * 1000;
 var RECENT_MS = 3 * DAY_MS;      // finished games stay checked this long, for late corrections
 var ESPN_MAX_DAYS_PER_RUN = 25;
